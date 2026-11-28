@@ -9,6 +9,26 @@ export function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+/**
+ * Transactional clone for state commits. Polyline point arrays are immutable:
+ * every editor either keeps the same array reference or replaces the whole
+ * array (replacePolyline), so they can be shared instead of deep-copied.
+ * On a 40k-point document this removes the dominant JSON copy cost on every
+ * click while still isolating all mutable state (notches/alignments/counters).
+ */
+export function cloneStateShallowPolylines(previousState) {
+  return {
+    ...previousState,
+    counters: { ...(previousState.counters || {}) },
+    polylines: {
+      A: previousState.polylines.A,
+      B: previousState.polylines.B,
+    },
+    alignments: previousState.alignments.map((p) => ({ ...p })),
+    notches: previousState.notches.map((n) => ({ ...n })),
+  };
+}
+
 export function finiteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
@@ -70,11 +90,61 @@ function roundInput(value) {
   return Math.abs(value - Math.round(value)) < 1e-9 ? String(Math.round(value)) : Number(value).toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
 }
 
-/** Build cumulative arc-length table for a polyline. */
+/**
+ * Compiled-polyline cache keyed by the immutable points array reference.
+ * Geometry work (arc table, contour path string, combined vertex-marker path,
+ * bounding box) is reused across clicks as long as the polyline is unchanged.
+ * A line replacement swaps in a new array, which misses the cache once and
+ * recompiles exactly that edge.
+ */
+const compileCache = new WeakMap();
+
+function buildOutlinePath(points) {
+  let d = '';
+  for (let i = 0; i < points.length; i += 1) {
+    d += `${i === 0 ? 'M' : 'L'} ${points[i].x.toFixed(3)} ${points[i].y.toFixed(3)} `;
+  }
+  return d.trim();
+}
+
+/**
+ * Dense bend/vertex markers are drawn together as one <path> (arc-based round
+ * dots) instead of one <circle> per vertex: a 20k-segment polyline then adds a
+ * single SVG node instead of 20001. All dots share the same radius/style.
+ */
+function buildVertexPath(points, radius) {
+  const r = radius.toFixed(3);
+  let d = '';
+  for (const p of points) {
+    const cx = p.x.toFixed(3);
+    const cy = p.y.toFixed(3);
+    d += `M ${cx} ${cy} m ${(-radius).toFixed(3)} 0 a ${r} ${r} 0 1 0 ${(radius * 2).toFixed(3)} 0 a ${r} ${r} 0 1 0 ${(-radius * 2).toFixed(3)} 0 `;
+  }
+  return d.trim();
+}
+
+function buildBounds(points) {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, maxX, minY, maxY };
+}
+
+/** Build cumulative arc-length table for a polyline (cached by array identity). */
 export function compilePolyline(points) {
   if (!Array.isArray(points) || points.length < 2) {
     throw new Error('折线至少需要两个点');
   }
+  const cached = compileCache.get(points);
+  if (cached) return cached;
+
   const segmentLengths = [];
   const cumulative = [0];
   let total = 0;
@@ -84,7 +154,17 @@ export function compilePolyline(points) {
     total += length;
     cumulative.push(total);
   }
-  return { points, segmentLengths, cumulative, total };
+  const compiled = {
+    points,
+    segmentLengths,
+    cumulative,
+    total,
+    outlinePath: buildOutlinePath(points),
+    vertexPath: buildVertexPath(points, 1.15),
+    bounds: buildBounds(points),
+  };
+  compileCache.set(points, compiled);
+  return compiled;
 }
 
 export function compiledEdges(doc) {
@@ -111,13 +191,17 @@ export function pointAtDistance(poly, distance) {
     return { x: p1.x, y: p1.y, angle, segmentIndex: poly.segmentLengths.length - 1, ratio: 1, distance: poly.total };
   }
 
-  let segmentIndex = 0;
-  for (let i = 0; i < poly.segmentLengths.length; i += 1) {
-    if (d >= poly.cumulative[i] - EPS && d <= poly.cumulative[i + 1] + EPS) {
-      segmentIndex = i;
-      break;
-    }
+  // Binary search for the segment whose [cumulative[i], cumulative[i+1]]
+  // contains d. cumulative is strictly increasing, so this is O(log n)
+  // instead of scanning up to 20k segments on every marker placement.
+  let lo = 0;
+  let hi = poly.segmentLengths.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (d <= poly.cumulative[mid + 1] + EPS) hi = mid;
+    else lo = mid + 1;
   }
+  const segmentIndex = lo;
 
   const p0 = poly.points[segmentIndex];
   const p1 = poly.points[segmentIndex + 1];
@@ -134,9 +218,15 @@ export function pointAtDistance(poly, distance) {
   };
 }
 
-/** Find arc coordinate of the closest projection of (x,y) onto a polyline. */
-export function nearestDistance(poly, x, y) {
-  let best = { distance: 0, metric: Infinity, x: 0, y: 0 };
+/**
+ * Find the closest projection of (x,y) onto the full polyline and return its
+ * arc distance (measured from the stitch-start end), projection point and
+ * segment index. Segments are scanned from the start end; ties use a strict
+ * metric comparison, so an equally close later segment never replaces an
+ * earlier one — at equal distance the first segment met from the start wins.
+ */
+export function nearestProjection(poly, x, y) {
+  let best = { metric: Infinity, x: poly.points[0].x, y: poly.points[0].y, distance: 0, segmentIndex: 0 };
   for (let i = 0; i < poly.segmentLengths.length; i += 1) {
     const p0 = poly.points[i];
     const p1 = poly.points[i + 1];
@@ -148,16 +238,23 @@ export function nearestDistance(poly, x, y) {
     const px = p0.x + dx * t;
     const py = p0.y + dy * t;
     const metric = (px - x) ** 2 + (py - y) ** 2;
+    // Strict '>' keeps the earlier (closer-to-start) segment on equal metric.
     if (metric < best.metric) {
       best = {
         metric,
         x: px,
         y: py,
         distance: poly.cumulative[i] + t * poly.segmentLengths[i],
+        segmentIndex: i,
       };
     }
   }
-  return best.distance;
+  return best;
+}
+
+/** Arc distance of the closest projection; tie resolved toward the start end. */
+export function nearestDistance(poly, x, y) {
+  return nearestProjection(poly, x, y).distance;
 }
 
 /** Start/end plus paired interior alignment points in pair order. */
@@ -218,9 +315,11 @@ export function getNotchDistances(doc, notch, edges = compiledEdges(doc), bounda
     : { a: mapped.distance, b: manualDistance };
 }
 
-export function getAllNotchDistances(doc) {
-  const edges = compiledEdges(doc);
-  const boundaries = getBoundaries(doc, edges);
+export function getAllNotchDistances(
+  doc,
+  edges = compiledEdges(doc),
+  boundaries = getBoundaries(doc, edges),
+) {
   return doc.notches.map((n) => ({ notch: n, distances: getNotchDistances(doc, n, edges, boundaries) }));
 }
 
@@ -361,7 +460,7 @@ export function addNotchAtDistance(previousState, manualSide, rawDistance) {
     return { ok: false, state: previousState, error: { code: 'BAD_DISTANCE', message: '剪口位置无效。' } };
   }
 
-  const state = clone(previousState);
+  const state = cloneStateShallowPolylines(previousState);
   const id = nextId(state, 'N');
   const mapped = mapAcross(state, side, distance, edges);
   state.notches.push({
@@ -393,7 +492,7 @@ export function lockNotchPair(previousState, notchId) {
     return { ok: true, state: previousState, notchId, error: null };
   }
 
-  const state = clone(previousState);
+  const state = cloneStateShallowPolylines(previousState);
   const target = state.notches.find((n) => n.id === notchId);
   const distances = getNotchDistances(state, target);
   target.status = 'locked';
@@ -439,7 +538,7 @@ export function lockNotchPair(previousState, notchId) {
 }
 
 export function deleteNotchPair(previousState, notchId) {
-  const state = clone(previousState);
+  const state = cloneStateShallowPolylines(previousState);
   const notch = state.notches.find((n) => n.id === notchId);
   if (!notch) {
     return { ok: false, state: previousState, error: { code: 'NO_NOTCH', message: '找不到该剪口对。' } };
@@ -481,7 +580,7 @@ export function updateAlignment(previousState, alignmentId, patch) {
     };
   }
 
-  const state = clone(previousState);
+  const state = cloneStateShallowPolylines(previousState);
   const target = state.alignments.find((p) => p.id === alignmentId);
   if (Object.prototype.hasOwnProperty.call(patch, 'a')) {
     target.a = Number(patch.a);
@@ -501,7 +600,7 @@ export function addAlignment(previousState, rawA, rawB) {
   if (!Number.isFinite(a) || !Number.isFinite(b)) {
     return { ok: false, state: previousState, error: { code: 'BAD_ALIGNMENT', message: '请输入有效的 A/B 沿线毫米数。' } };
   }
-  const state = clone(previousState);
+  const state = cloneStateShallowPolylines(previousState);
   const id = nextId(state, 'P');
   state.alignments.push({ id, label: id, a, b, locked: false, kind: 'manual' });
   state.alignments.sort((p, q) => p.a - q.a);
@@ -518,7 +617,7 @@ export function deleteAlignment(previousState, alignmentId) {
   if (existing.locked) {
     return { ok: false, state: previousState, error: { code: 'ALIGNMENT_LOCKED', message: '锁定剪口生成的对位点不可删除；请先删除对应剪口对。' } };
   }
-  const state = clone(previousState);
+  const state = cloneStateShallowPolylines(previousState);
   state.alignments = state.alignments.filter((p) => p.id !== alignmentId);
   const result = commitCandidate(state);
   if (!result.ok) return { ok: false, state: previousState, error: result.error };
@@ -531,7 +630,7 @@ export function replacePolyline(previousState, side, points) {
   if (upper !== 'A' && upper !== 'B') {
     return { ok: false, state: previousState, error: { code: 'BAD_SIDE', message: '边编号必须是 A 或 B。' } };
   }
-  const state = clone(previousState);
+  const state = cloneStateShallowPolylines(previousState);
   state.polylines[upper] = points;
   const result = commitCandidate(state);
   if (!result.ok) return { ok: false, state: previousState, error: result.error };

@@ -6,7 +6,11 @@
   "description": "JavaScript + SVG pattern notch matching workbench with arc-ratio pairing and conflict rollback.",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test/core.test.js test/web-dom.test.js"
+    "test": "node --test test/core.test.js test/web-dom.test.js",
+    "bench": "node bench/bench.js optimized .",
+    "bench:baseline": "node bench/bench.js baseline ./.baseline",
+    "bench:compare": "node bench/compare.js",
+    "e2e": "node bench/e2e-smoke.mjs"
   },
   "engines": {
     "node": ">=20"

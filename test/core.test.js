@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   addNotchAtDistance,
+  cloneStateShallowPolylines,
   compilePolyline,
   createSampleState,
   formatMm,
@@ -10,7 +11,9 @@ import {
   lockNotchPair,
   mapAcross,
   nearestDistance,
+  nearestProjection,
   parsePolylineText,
+  pointAtDistance,
   updateAlignment,
   validateDoc,
 } from '../public/core.js';
@@ -157,4 +160,92 @@ test('mapAcross clamps endpoint positions to paired endpoints', () => {
   const state = simpleState();
   assert.equal(mapAcross(state, 'A', 0).distance, 0);
   assert.equal(mapAcross(state, 'A', 100).distance, 80);
+});
+
+test('nearest projection tie resolves to the segment met first from the start end', () => {
+  // Symmetric V: segment 0 (0,0)->(10,10) and segment 1 (10,10)->(20,0) are
+  // equally long. Point (10,14) sits on the symmetry axis, so its squared
+  // distance to both segments is identical (16); the strict metric comparison
+  // must keep segment 0, the first one met from the stitch-start end.
+  const poly = compilePolyline([
+    { x: 0, y: 0 },
+    { x: 10, y: 10 },
+    { x: 20, y: 0 },
+  ]);
+  const projection = nearestProjection(poly, 10, 14);
+  assert.equal(projection.segmentIndex, 0);
+  // Projection foot is the shared apex (10,10) at arc distance sqrt(200).
+  assert.ok(Math.abs(projection.distance - Math.hypot(10, 10)) < 1e-9);
+  assert.equal(nearestDistance(poly, 10, 14), projection.distance);
+
+  // An asymmetric point closer to segment 1 still picks the genuinely closer one.
+  const closerToSecond = nearestProjection(poly, 19, 0);
+  assert.equal(closerToSecond.segmentIndex, 1);
+});
+
+test('compilePolyline caches geometry by array identity and carries drawing data', () => {
+  const points = [{ x: 0, y: 0 }, { x: 30, y: 40 }, { x: 60, y: 40 }];
+  const first = compilePolyline(points);
+  const second = compilePolyline(points);
+  assert.equal(second, first, 'unchanged points array must reuse the cached compilation');
+  assert.equal(second.outlinePath, 'M 0.000 0.000 L 30.000 40.000 L 60.000 40.000');
+  assert.match(second.vertexPath, /^M 0\.000 0\.000 m -1\.150 0 a/);
+  // One sub-path per vertex in the combined marker path.
+  assert.equal(second.vertexPath.match(/M /g).length, points.length);
+  assert.deepEqual(second.bounds, { minX: 0, maxX: 60, minY: 0, maxY: 40 });
+
+  // Replacing the polyline with a new array recompiles (cache miss once).
+  const replaced = compilePolyline(points.map((p) => ({ x: p.x, y: p.y + 5 })));
+  assert.notEqual(replaced, first);
+  assert.equal(replaced.bounds.minY, 5);
+});
+
+test('pointAtDistance binary search stays exact on a 20k-segment polyline', () => {
+  const pointCount = 20001;
+  const dense = [];
+  for (let i = 0; i < pointCount; i += 1) {
+    dense.push({ x: i * 1.5, y: Math.sin(i / 97) * 3 });
+  }
+  const poly = compilePolyline(dense);
+  assert.equal(poly.segmentLengths.length, pointCount - 1);
+
+  // Endpoints clamp correctly.
+  assert.equal(pointAtDistance(poly, 0).segmentIndex, 0);
+  const endHit = pointAtDistance(poly, poly.total);
+  assert.equal(endHit.segmentIndex, poly.segmentLengths.length - 1);
+  assert.equal(endHit.ratio, 1);
+
+  // Every exact vertex cumulative distance resolves to the right segment.
+  for (let i = 1; i < poly.cumulative.length - 1; i += 997) {
+    const hit = pointAtDistance(poly, poly.cumulative[i]);
+    const point = dense[i];
+    assert.ok(Math.abs(hit.x - point.x) < 1e-9 && Math.abs(hit.y - point.y) < 1e-9);
+    assert.ok(hit.segmentIndex === i || hit.segmentIndex === i - 1, 'vertex lands on an adjacent segment');
+  }
+
+  // Interior samples are monotonic in x and stay on the polyline.
+  let previousX = -Infinity;
+  for (let k = 1; k <= 50; k += 1) {
+    const d = (poly.total * k) / 51;
+    const hit = pointAtDistance(poly, d);
+    assert.ok(hit.distance >= 0 && hit.distance <= poly.total);
+    assert.ok(hit.x >= previousX);
+    previousX = hit.x;
+  }
+});
+
+test('transaction clones share immutable polyline arrays but isolate mutable state', () => {
+  const previous = createSampleState();
+  const cloned = cloneStateShallowPolylines(previous);
+  assert.equal(cloned.polylines.A, previous.polylines.A);
+  assert.equal(cloned.polylines.B, previous.polylines.B);
+  assert.notEqual(cloned.notches, previous.notches);
+  assert.notEqual(cloned.alignments, previous.alignments);
+  assert.notEqual(cloned.counters, previous.counters);
+
+  const result = addNotchAtDistance(previous, 'A', 20);
+  assert.equal(result.ok, true, result.error?.message);
+  assert.equal(result.state.polylines.A, previous.polylines.A, 'committed state shares the same geometry array');
+  assert.notEqual(result.state.notches, previous.notches);
+  assert.equal(previous.notches.length, 0, 'rejected/previous state stays isolated from the commit');
 });

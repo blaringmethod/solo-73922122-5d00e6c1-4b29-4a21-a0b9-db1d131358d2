@@ -1,7 +1,7 @@
 import {
   addAlignment,
   addNotchAtDistance,
-  clone,
+  cloneStateShallowPolylines,
   createSampleState,
   deleteAlignment,
   deleteNotchPair,
@@ -25,6 +25,24 @@ let dragState = null;
 let alertTimer = null;
 
 const refs = {};
+
+/**
+ * Per-state derived geometry cache. Every successful transaction swaps in a
+ * new state reference, which invalidates the cache once; rejected edits keep
+ * the old reference, so clicks afterwards continue to locate against the old
+ * polyline. While the polylines are unchanged, arc tables, contour path data,
+ * the combined vertex-marker path and the bounding box are reused on every
+ * click instead of being rebuilt.
+ */
+let viewCache = null;
+function getViewGeometry() {
+  if (viewCache && viewCache.state === state) return viewCache;
+  const edges = compiledEdges(state);
+  const boundaries = getBoundaries(state, edges);
+  const located = getAllNotchDistances(state, edges, boundaries);
+  viewCache = { state, edges, boundaries, located };
+  return viewCache;
+}
 
 function $(selector) {
   return document.querySelector(selector);
@@ -105,7 +123,11 @@ function handleEdgeClick(side, event) {
     showAlert('无法把点击位置换算成毫米坐标。');
     return;
   }
-  const edges = compiledEdges(state);
+  // Locate against the geometry of the currently displayed document. On a
+  // rejected line change the state reference is unchanged, so this stays on
+  // the old polyline; after a successful change the first click uses the new
+  // one because getViewGeometry recompiles for the new state reference.
+  const { edges } = getViewGeometry();
   const distance = nearestDistance(edges[side], point.x, point.y);
   const result = addNotchAtDistance(state, side, distance);
   if (!result.ok) {
@@ -132,7 +154,7 @@ function startAlignmentDrag(event, alignment, side) {
     if (!dragState || dragState.id !== alignment.id) return;
     const point = clientToSvgMm(moveEvent);
     if (!point) return;
-    const edges = compiledEdges(state);
+    const { edges } = getViewGeometry();
     const distance = nearestDistance(edges[side], point.x, point.y);
     dragState.distance = distance;
 
@@ -172,13 +194,21 @@ function renderSvg() {
   svg.classList.toggle('mode-notch', mode === 'notch');
   svg.classList.toggle('mode-align', mode === 'align');
 
-  const edges = compiledEdges(state);
-  const boundaries = getBoundaries(state, edges);
-  const allPoints = [...state.polylines.A, ...state.polylines.B];
-  const minX = Math.min(...allPoints.map((p) => p.x));
-  const maxX = Math.max(...allPoints.map((p) => p.x));
-  const minY = Math.min(...allPoints.map((p) => p.y));
-  const maxY = Math.max(...allPoints.map((p) => p.y));
+  const { edges, boundaries, located: locatedNotches } = getViewGeometry();
+
+  // Bounding box is computed once per polyline at compile time and cached;
+  // avoid Math.min(...40k points) spread allocations on every render.
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const side of ['A', 'B']) {
+    const b = edges[side].bounds;
+    minX = Math.min(minX, b.minX);
+    maxX = Math.max(maxX, b.maxX);
+    minY = Math.min(minY, b.minY);
+    maxY = Math.max(maxY, b.maxY);
+  }
   const padX = Math.max(14, (maxX - minX) * 0.08);
   const padY = Math.max(16, (maxY - minY) * 0.16);
   svg.setAttribute(
@@ -199,7 +229,7 @@ function renderSvg() {
     }, connectorLayer);
   }
 
-  for (const located of getAllNotchDistances(state)) {
+  for (const located of locatedNotches) {
     const pa = pointAtDistance(edges.A, located.distances.a);
     const pb = pointAtDistance(edges.B, located.distances.b);
     svgElement('line', {
@@ -209,23 +239,23 @@ function renderSvg() {
     }, connectorLayer);
   }
 
-  // Edges and vertices.
+  // Edges and vertices. The contour `d` strings and the combined vertex-marker
+  // path are part of the cached compiled polyline, so on repeated clicks they
+  // are reused as-is and no per-vertex SVG nodes are created.
   for (const side of ['A', 'B']) {
     const poly = edges[side];
     const group = svgElement('g', { class: `edge-${side.toLowerCase()}` }, svg);
-    const d = poly.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(3)} ${p.y.toFixed(3)}`).join(' ');
-    svgElement('path', { class: 'edge-line', d }, group);
+    svgElement('path', { class: 'edge-line', d: poly.outlinePath }, group);
     const hit = svgElement('path', {
       class: 'edge-hit',
-      d,
+      d: poly.outlinePath,
       'data-side': side,
       'aria-label': `${side} 边点击添加剪口`,
     }, group);
     hit.addEventListener('click', (event) => handleEdgeClick(side, event));
 
-    poly.points.forEach((p, index) => {
-      svgElement('circle', { class: 'vertex', cx: p.x, cy: p.y, r: 1.15, 'data-vertex-index': index }, group);
-    });
+    // Dense bend marks: all dots in a single stroked/filled path node.
+    svgElement('path', { class: 'vertex', d: poly.vertexPath }, group);
 
     const start = poly.points[0];
     svgElement('circle', { class: 'start-marker', cx: start.x, cy: start.y, r: 2.1 }, group);
@@ -289,7 +319,7 @@ function renderSvg() {
   }
 
   // Notch marks.
-  for (const { notch, distances } of getAllNotchDistances(state)) {
+  for (const { notch, distances } of locatedNotches) {
     for (const side of ['A', 'B']) {
       const distance = side === 'A' ? distances.a : distances.b;
       const p = pointAtDistance(edges[side], distance);
@@ -335,7 +365,7 @@ function renderSvg() {
 function renderAlignmentTable() {
   const tbody = refs.alignmentTable.querySelector('tbody');
   tbody.replaceChildren();
-  const edges = compiledEdges(state);
+  const { edges } = getViewGeometry();
   const rows = [
     { id: 'start', label: '起针端', a: 0, b: 0, fixed: true, locked: true },
     ...state.alignments,
@@ -404,7 +434,7 @@ function renderAlignmentTable() {
 function renderNotchList() {
   const container = refs.notchList;
   container.replaceChildren();
-  const located = getAllNotchDistances(state);
+  const { located } = getViewGeometry();
   if (!located.length) {
     const empty = document.createElement('div');
     empty.className = 'notch-empty';
@@ -467,7 +497,7 @@ function renderNotchList() {
 function renderDimensionTable() {
   const tbody = refs.dimensionTable.querySelector('tbody');
   tbody.replaceChildren();
-  const located = getAllNotchDistances(state);
+  const { located } = getViewGeometry();
 
   for (const { notch, distances } of located) {
     for (const side of ['A', 'B']) {
@@ -542,6 +572,8 @@ function initialize() {
   });
 
   $('#reset-sample').addEventListener('click', () => {
+    // A new state reference invalidates the geometry cache, so the first click
+    // after restoring the sample locates on the built-in polylines.
     state = createSampleState();
     mode = 'notch';
     const notchRadio = document.querySelector('input[name="mode"][value="notch"]');
@@ -552,21 +584,28 @@ function initialize() {
   });
 
   $('#apply-polylines').addEventListener('click', () => {
+    clearAlert();
     const parsedA = parsePolylineText(refs.polyA.value);
     const parsedB = parsePolylineText(refs.polyB.value);
     if (!parsedA.ok || !parsedB.ok) {
       showAlert([parsedA.error, parsedB.error].filter(Boolean).join(' '));
       return;
     }
-    const candidate = clone(state);
+    const candidate = cloneStateShallowPolylines(state);
     candidate.polylines.A = parsedA.points;
     candidate.polylines.B = parsedB.points;
     const validation = validateDoc(candidate);
     if (!validation.ok) {
+      // Rejected line change: keep the current state reference, so the view
+      // cache and all later clicks keep locating against the old polylines.
       showAlert(validation.error.message);
       return;
     }
+    // Accepted line change: swap state first so the very next click locates on
+    // the new polylines; getViewGeometry recompiles the new arc tables once.
     state = candidate;
+    viewCache = null;
+    getViewGeometry();
     syncPolylineInputs();
     renderAll();
     showAlert('两条毫米折线已应用，剪口与尺寸按新折线弧长重算。', 'success');
@@ -645,7 +684,7 @@ function initialize() {
       },
       renderAll,
       clickEdgeAtMm: (side, x, y) => {
-        const edges = compiledEdges(state);
+        const { edges } = getViewGeometry();
         const distance = nearestDistance(edges[side], x, y);
         const result = addNotchAtDistance(state, side, distance);
         if (result.ok) {

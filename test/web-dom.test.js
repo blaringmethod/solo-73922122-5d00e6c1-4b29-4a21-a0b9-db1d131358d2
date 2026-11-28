@@ -152,3 +152,135 @@ test('web workflow: click, lock, then adjust alignment and preserve/roll back ta
   assert.equal(document.querySelectorAll('g.notch-mark[data-notch-side="A"]').length, 2);
   assert.equal(document.querySelectorAll('[data-alignment-id]').length >= 4, true);
 });
+
+test('dense bend markers are combined into one path per edge', () => {
+  // The sample polylines have 5 points each; with combined vertex rendering
+  // there must be a single vertex path per edge and no per-vertex circles.
+  const vertexPaths = document.querySelectorAll('path.vertex');
+  assert.equal(vertexPaths.length, 2);
+  for (const path of vertexPaths) {
+    const subPaths = path.getAttribute('d').match(/M /g);
+    assert.ok(subPaths && subPaths.length >= 5, 'vertex path contains one sub-path per bend');
+  }
+  assert.equal(document.querySelectorAll('circle.vertex').length, 0);
+  assert.equal(document.querySelectorAll('path.edge-line').length, 2);
+  assert.equal(document.querySelectorAll('path.edge-hit').length, 2);
+});
+
+test('accepted line change locates the next click on the new polyline', () => {
+  // Start from a clean sample via the reset button.
+  document.querySelector('#reset-sample').click();
+  assert.equal(app.getState().notches.length, 0);
+
+  const newA = '0, 0\n50, 0\n100, 0\n150, 0\n200, 0';
+  const newB = '0, 30\n55, 30\n110, 30\n165, 30\n220, 30';
+  document.querySelector('#poly-a').value = newA;
+  document.querySelector('#poly-b').value = newB;
+  document.querySelector('#apply-polylines').click();
+  const applyAlert = document.querySelector('#alert');
+  assert.equal(applyAlert.classList.contains('success'), true, 'accepted line change shows a success notice');
+  assert.match(applyAlert.textContent, /已应用/);
+
+  const stateAfterApply = app.getState();
+  assert.equal(stateAfterApply.polylines.A.length, 5);
+  const totalA = compiledEdges(stateAfterApply).A.total;
+  assert.equal(totalA, 200);
+
+  // First click after the successful line change must project on the new line.
+  const point = pointAtDistance(compiledEdges(stateAfterApply).A, 60);
+  const hit = document.querySelector('path.edge-hit[data-side="A"]');
+  hit.dispatchEvent(new window.MouseEvent('click', {
+    bubbles: true,
+    cancelable: true,
+    clientX: point.x,
+    clientY: point.y,
+  }));
+  const after = app.getState();
+  assert.equal(after.notches.length, 1);
+  assert.ok(Math.abs(after.notches[0].manualDistance - 60) < 1e-6);
+  assert.equal(after.notches[0].manualSide, 'A');
+});
+
+test('rejected line change keeps the old polyline for later clicks', () => {
+  document.querySelector('#reset-sample').click();
+  const before = app.getState();
+  const oldPointsA = before.polylines.A;
+  const oldTotalA = compiledEdges(before).A.total;
+
+  // Invalid polyline: a zero-length segment, which parsePolylineText rejects.
+  document.querySelector('#poly-a').value = '0, 0\n10, 0\n10, 0';
+  document.querySelector('#poly-b').value = '0, 0\n20, 0';
+  document.querySelector('#apply-polylines').click();
+
+  const alertBox = document.querySelector('#alert');
+  assert.equal(alertBox.hidden, false);
+  assert.match(alertBox.textContent, /重合|长度为 0/);
+  const unchanged = app.getState();
+  assert.equal(unchanged, before, 'rejected change must keep the previous state reference');
+  assert.equal(unchanged.polylines.A, oldPointsA);
+  assert.equal(compiledEdges(unchanged).A.total, oldTotalA);
+
+  // A subsequent click still lands on the old sample polyline.
+  const point = pointAtDistance(compiledEdges(unchanged).A, 30);
+  document.querySelector('path.edge-hit[data-side="A"]').dispatchEvent(
+    new window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: point.x, clientY: point.y }),
+  );
+  const after = app.getState();
+  assert.equal(after.notches.length, 1);
+  assert.ok(Math.abs(after.notches[0].manualDistance - 30) < 1e-6);
+});
+
+test('reset sample restores the built-in document and the first click uses it', () => {
+  document.querySelector('#reset-sample').click();
+  const restored = app.getState();
+  assert.equal(restored.notches.length, 0);
+  assert.equal(restored.alignments.length, 2);
+  const point = pointAtDistance(compiledEdges(restored).A, 50);
+  document.querySelector('path.edge-hit[data-side="A"]').dispatchEvent(
+    new window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: point.x, clientY: point.y }),
+  );
+  assert.equal(app.getState().notches.length, 1);
+});
+
+test('rejected notch keeps the displayed graph and dimension table unchanged', () => {
+  document.querySelector('#reset-sample').click();
+  const edgeA = compiledEdges(app.getState()).A;
+
+  // First legal notch at 40 mm.
+  let p = pointAtDistance(edgeA, 40);
+  document.querySelector('path.edge-hit[data-side="A"]').dispatchEvent(
+    new window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: p.x, clientY: p.y }),
+  );
+  assert.equal(app.getState().notches.length, 1);
+
+  const tableBefore = document.querySelector('#dimension-table tbody').textContent;
+  const svgNotchesBefore = document.querySelectorAll('g.notch-mark').length;
+  const stateBefore = app.getState();
+
+  // A second notch only 2 mm away violates the 3 mm minimum gap and must roll back.
+  p = pointAtDistance(edgeA, 42);
+  document.querySelector('path.edge-hit[data-side="A"]').dispatchEvent(
+    new window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: p.x, clientY: p.y }),
+  );
+
+  assert.equal(app.getState(), stateBefore, 'failed commit returns the same state reference');
+  assert.equal(app.getState().notches.length, 1);
+  assert.match(document.querySelector('#alert').textContent, /不足 3 mm/);
+  assert.equal(
+    document.querySelector('#dimension-table tbody').textContent,
+    tableBefore,
+    'dimension table keeps the pre-conflict values',
+  );
+  assert.equal(
+    document.querySelectorAll('g.notch-mark').length,
+    svgNotchesBefore,
+    'graph keeps the pre-conflict notch marks',
+  );
+
+  // After the rejection, a legal click far enough away still works on the same polyline.
+  p = pointAtDistance(edgeA, 80);
+  document.querySelector('path.edge-hit[data-side="A"]').dispatchEvent(
+    new window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: p.x, clientY: p.y }),
+  );
+  assert.equal(app.getState().notches.length, 2);
+});
